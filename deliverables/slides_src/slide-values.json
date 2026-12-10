@@ -1,0 +1,45 @@
+{
+  "tools": [
+    {
+      "name": "set_avatar_state",
+      "action": "啟動專注 90 秒",
+      "seq": 496,
+      "ms": 73.529,
+      "dot": 883
+    },
+    {
+      "name": "get_desk_status",
+      "action": "查回專注中、剩 90 秒",
+      "seq": 496,
+      "ms": 115.379,
+      "dot": 908
+    },
+    {
+      "name": "update_progress",
+      "action": "進度改為 64%",
+      "seq": 498,
+      "ms": 53.616,
+      "dot": 849
+    },
+    {
+      "name": "push_decision",
+      "action": "建立決策卡，顯示 CHECK",
+      "seq": 499,
+      "ms": 63.809,
+      "dot": 866
+    }
+  ],
+  "tools_note": "Windows 欄從本機 HTTP 發送計至收到回執；Dot 欄從發出 Windows 命令計至結果返回，含工具執行開銷。四次皆成功；均非光學亮燈時間。",
+  "win50": 67.209,
+  "win95": 72.714,
+  "bridge50": 14.247,
+  "bridge95": 14.854,
+  "bench_count": "40 / 40",
+  "wd": "3.08 s",
+  "rc": "0.50 s",
+  "recovery_detail": "暫停專案服務後，MCU 離線幀最高亮度為 1；恢復後接回原動畫。另移除本專案 ADB 轉送，首讀失敗，第二次於 2.37 秒恢復；未實拔 USB。",
+  "duration": "連續 185.7 秒",
+  "soak": "182 次觀察、31 次狀態更新皆成功；看門狗計數維持 3，沒有新增逾時。",
+  "memory": "7 次取樣：Windows 22.21–22.43 MiB；板上容器 48.53–50.09 MiB。",
+  "offline": "離線 Demo：瀏覽器僅准回環流量，238 筆請求全在本機；8 步驟全部完成，未停用系統網卡。"
+}
