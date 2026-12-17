@@ -1,7 +1,7 @@
 """DotPulse CLI: POST one tool to the authorized Windows loopback gateway."""
 import argparse,http.client,json,sys,time
 from pathlib import Path
-TOOLS=('set_avatar_state','update_progress','push_decision','get_desk_status')
+TOOLS=('start_task','update_task','get_tasks','start_survey','record_reply','extend_survey','confirm_reply')
 def call(name,body,port=8770):
     if name not in TOOLS or not isinstance(body,dict): raise ValueError('invalid tool or JSON object')
     c=http.client.HTTPConnection('127.0.0.1',port,timeout=15); started=time.perf_counter()

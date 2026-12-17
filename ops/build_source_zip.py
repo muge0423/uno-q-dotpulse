@@ -2,7 +2,8 @@ from pathlib import Path
 import zipfile
 root=Path(__file__).resolve().parent.parent
 out=root/"deliverables"/"DotPulse_source.zip"
-dirs=("board","firmware","pc","mcp_relay","ops","docs","deliverables/slides_src","deliverables/video_src")
+out.parent.mkdir(parents=True,exist_ok=True)
+dirs=("board","firmware","pc","mcp_relay","ops","docs")
 keep={".py",".ps1",".sh",".cmd",".bat",".ino",".cpp",".c",".h",".hpp",".js",".mjs",".html",".css",".md",".json",".yaml",".yml",".toml",".svg",".srt",".ass",".txt"}
 skip={".build",".runtime","__pycache__",".git","node_modules",".cache","profile","frames","tmp","dist","build"}
 paths=[root/"README.md",root/"start_unoq_dot.cmd",root/"start_dashboard.bat"]

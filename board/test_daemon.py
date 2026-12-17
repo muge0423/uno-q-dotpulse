@@ -1,138 +1,267 @@
-"""Hardware-independent regression tests. The root performs separate, real board acceptance."""
-import http.client
-import json
+"""Offline v3 firmware double, queue, concurrent completions and SQLite recovery."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import threading
-import time
 import unittest
+import sqlite3
+from unittest.mock import Mock, patch
 import unoq_avatar_daemon as d
+from task_queue import TaskQueue, Conflict
 
-class MCU:
-    """Driver double only. No photo, hardware or timing assertions are inferred from this."""
-    def __init__(self):
-        self.seq=0; self.state=7; self.count=0; self.trip=0; self.down=False; self.inputs=[]
-    def call(self,name,*p):
-        if self.down: raise ConnectionError("fake link removed")
-        if name=="dp_apply":
-            self.seq,self.state,value,label,frame=p
-            self.count+=1; self.inputs.append(p)
+
+class Bridge:
+    seq=state=number=0
+    down=False
+    def call(self,name,*args):
+        if self.down: raise ConnectionError('offline')
+        if name=='dp_apply':
+            self.seq,self.state,self.number=args
             return self.seq
-        if name=="dp_frame": return self.inputs[-1][-1] if self.state==6 else "0"*104
-        if name=="dp_ping": return self.seq
-        if name=="dp_status": return f"1,{self.seq},{self.state},{self.count},{self.trip}"
+        if name=='dp_ping': return self.seq
+        if name=='dp_status': return f'3,{self.seq},{self.state},{self.number},11,0'
+        if name=='dp_frame': return '0'*104
         raise ValueError(name)
 
-class Case(unittest.TestCase):
+
+class Tests(unittest.TestCase):
     def setUp(self):
-        self.tmp=TemporaryDirectory(dir=Path(__file__).resolve().parent)
-        root=Path(self.tmp.name)
-        for ch in ("red","green","blue"):
-            p=root/ch
-            p.mkdir(); (p/"brightness").write_text("0"); (p/"max_brightness").write_text("1")
-        self.rgb=d.RGB(root); self.rgb.paths=[root/ch for ch in ("red","green","blue")]; self.path=str(root/"data.db")
-        self.store=d.Store(self.path); self.mcu=MCU(); self.desk=d.Desk(self.store,self.mcu,self.rgb)
-        self.server=d.ThreadingHTTPServer(("127.0.0.1",0),d.Handler); self.server.desk=self.desk
-        self.server.timeout=.1
-        self.t=threading.Thread(target=self.server.serve_forever,kwargs={"poll_interval":.01}); self.t.start()
+        self.link=Bridge()
+        self.d=d.Desk(self.link,Mock(sample={}))
+        self.q=self.d.tasks
+        self.addCleanup(self.q.db.close)
+        self.d.tick()
 
-    def tearDown(self):
-        self.server.shutdown(); self.server.server_close(); self.t.join(2); self.store.db.close(); self.tmp.cleanup()
+    def start(self,name):
+        return self.d.command('start_task',{'name':name})['task_id']
 
-    def rq(self,method,path,body=None):
-        conn=http.client.HTTPConnection("127.0.0.1",self.server.server_port,timeout=5)
-        try:
-            data=json.dumps(body,ensure_ascii=False).encode("utf8") if body is not None else None
-            conn.request(method,path,data,{"Content-Type":"application/json"} if data else {})
-            resp=conn.getresponse(); return resp.status,json.loads(resp.read())
-        finally: conn.close()
+    def set(self,k,s):
+        return self.d.command('update_task',{'task_id':k,'state':s})
 
-    def test_state_cycle(self):
-        a="7"+"0"*103; b="0"*102+"42"
-        self.assertEqual(self.rq("PUT","/v1/animations/a",{"frames":[a,b],"frame_ms":150})[0],200)
-        self.assertEqual(self.rq("GET","/v1/animations/a")[1]["frames"],[a,b])
-        for i,name in enumerate(d.STATES):
-            extra={"progress":{"value":53},"decision":{"message":"測試","label":"GO"},
-                   "focus":{"duration_s":15},"custom":{"animation_id":"a"}}.get(name,{})
-            code,res=self.rq("POST","/v1/state",{"state":name,**extra})
-            self.assertEqual(code,200,res)
-            self.assertEqual((res["applied"],res["mcu"]["state"],res["mcu"]["seq"]),(True,name,res["seq"]))
-            self.assertTrue(res["rgb"]["ok"])
-            self.assertEqual(self.mcu.inputs[-1][1],i)
-            if i==6:
-                self.assertEqual(self.mcu.inputs[-1][-1],a)
-                self.desk.next_frame=time.monotonic()-.01; self.desk.tick()
-                self.assertEqual(self.mcu.inputs[-1][-1],b)
-        self.assertTrue(self.rq("GET","/v1/status")[1]["connected"])
-        self.assertGreater(len(self.rq("GET","/v1/events")[1]["events"]),8)
+    def expire(self):
+        self.q.until=0
+        self.d.tick()
 
-    def test_link_failure_and_autorecover(self):
-        self.mcu.down=True
-        code,res=self.rq("POST","/v1/state",{"state":"progress","value":60})
-        self.assertEqual(code,503); self.assertFalse(res["applied"])
-        self.assertEqual(self.rq("GET","/v1/status")[1]["rgb"]["state"],"offline")
-        self.mcu.down=False; self.desk.retry=0; self.desk.tick()
-        self.assertEqual((self.desk.status()["recoveries"],self.desk.status()["mcu"]["state"]),(1,"progress"))
-        self.mcu.state=7; self.mcu.trip+=1
-        self.desk.heartbeat=0; self.desk.tick()
-        self.assertFalse(self.desk.connected)
-        self.desk.retry=0; self.desk.tick()
-        self.assertEqual(self.mcu.state,2)
-        self.assertEqual(self.desk.status()["recoveries"],2)
+    def survey(self,code='A17'):
+        return self.d.command('start_survey',dict(code=code,target_count=2,duration_seconds=120))['task_id']
 
-    def test_db_reopen_focus_and_library(self):
-        self.rq("PUT","/v1/animations/zzz",{"frames":["5"*104]})
-        self.rq("POST","/v1/state",{"state":"decision","message":"保留資料"})
-        self.rq("POST","/v1/state",{"state":"focus","duration_s":80})
-        self.store.db.close(); self.store=d.Store(self.path); self.desk=d.Desk(self.store,self.mcu,self.rgb)
-        self.server.desk=self.desk; self.desk.tick()
-        self.assertEqual(self.rq("GET","/v1/animations/zzz")[1]["frames"],["5"*104])
-        self.assertIn("保留資料",json.dumps(self.rq("GET","/v1/events"),ensure_ascii=False))
-        self.assertGreater(self.desk.remaining(),70)
-        self.desk.deadline=time.monotonic()-.01; self.desk.tick()
-        self.assertEqual(self.desk.status()["mcu"]["state"],"done")
+    def reply(self,key,slot):
+        return self.d.command('record_reply',dict(task_id=key,slot=slot))
 
-    def test_live_frame_and_unavailable(self):
-        pattern="01234567"*13
-        self.rq("PUT","/v1/animations/diag",{"frames":[pattern]})
-        ack=self.rq("POST","/v1/state",{"state":"custom","animation_id":"diag"})[1]
-        status,read=self.rq("GET","/v1/frame")
-        self.assertEqual((status,read["seq"],read["frame"],read["state"]),(200,ack["seq"],pattern,"custom"))
-        self.mcu.down=True
-        self.assertEqual(self.rq("GET","/v1/frame")[0],503)
+    def approval(self,key):
+        return dict(task_id=key,decision_id=self.q.lookup(key)['decision_id'],owner_confirmed=True)
 
-    def test_cards_and_ack_after_link_recovery(self):
-        self.mcu.down=True
-        status,r=self.rq("POST","/v1/decisions",{"title":"Use file?","message":"file.pdf","label":"FILE"})
-        self.assertEqual((status,r["applied"],r["persisted"]),(503,False,True))
-        i=r["decision"]["id"]; base=f"/v1/decisions/{i}"
-        self.assertIsNone(r["decision"]["ack_seq"])
-        self.mcu.down=False; self.desk.retry=0; self.desk.tick()
-        cards=self.rq("GET","/v1/decisions")[1]
-        self.assertEqual((cards["pending_count"],cards["deferred_count"]),(1,0))
-        self.assertEqual(cards["decisions"][0]["ack_seq"],self.mcu.seq)
-        status,a=self.rq("POST",base+"/defer",{})
-        self.assertEqual((status,a["decision"]["status"]),(200,"deferred"))
-        cards=self.rq("GET","/v1/decisions")[1]
-        self.assertEqual((cards["pending_count"],cards["deferred_count"]),(0,1))
-        self.store.db.close(); self.store=d.Store(self.path); self.desk=d.Desk(self.store,self.mcu,self.rgb)
-        self.server.desk=self.desk; self.desk.tick()
-        self.assertEqual(self.rq("GET","/v1/decisions")[1]["decisions"][0]["status"],"deferred")
-        status,a=self.rq("POST",base+"/approve",{})
-        self.assertEqual((status,a["decision"]["status"],a["decision"]["ack_seq"],a["mcu"]["state"]),
-                         (200,"approved",a["seq"],"done"))
-        self.assertEqual(self.rq("POST",base+"/reject",{})[0],409)
-        i2=self.rq("POST","/v1/decisions",{"title":"Test","message":""})[1]["decision"]["id"]
-        self.assertEqual(self.rq("POST",f"/v1/decisions/{i2}/reject",{})[1]["decision"]["status"],"rejected")
-        self.assertEqual(self.rq("POST","/v1/decisions/999999/reject",{})[0],404)
+    def confirm(self,key,action):
+        return self.d.command('confirm_reply',dict(**self.approval(key),action=action))
 
-    def test_invalid_requests_preserve_state(self):
-        self.rq("POST","/v1/state",{"state":"idle"})
-        for v in (-1,101,True,0.4):
-            self.assertEqual(self.rq("POST","/v1/state",{"state":"progress","value":v})[0],400)
-        self.assertEqual(self.rq("POST","/v1/state",{"state":"custom","animation_id":"missing"})[0],404)
-        self.assertEqual(self.rq("PUT","/v1/animations/x",{"frames":["8"*104]})[0],400)
-        self.assertEqual(self.desk.status()["desired"],{"state":"idle"})
-        self.assertEqual(self.rq("GET","/v1/animations/../x")[0],404)
+    def test_name_and_code(self):
+        body=dict(code='M17',target_count=1,duration_seconds=120)
+        for bad in (' ',None,'bad\nname','x'*61):
+            with self.assertRaises(ValueError):
+                self.d.command('start_survey',dict(**body,name=bad))
+        r=self.d.command('start_survey',dict(**body,name='測試通知'))
+        self.assertEqual((r['name'],r['code']),('測試通知','M17'))
+        with self.assertRaises(Conflict):
+            self.d.command('start_survey',body)
+        self.set(r['task_id'],'idle')
+        self.assertEqual(self.d.command('start_survey',body)['name'],'回覆追蹤 M17')
 
-if __name__=="__main__": unittest.main()
+    def test_owner_decision_required(self):
+        key=self.survey()
+        with self.assertRaises(Conflict): self.confirm(key,'ack')
+        self.reply(key,1)
+        r=self.reply(key,2)
+        self.assertTrue(r['requires_confirmation'])
+        for state in ('thinking','done','idle','error'):
+            with self.assertRaises(Conflict): self.set(key,state)
+        for bad in (False,1,None,'true'):
+            body=self.approval(key)
+            body.update(owner_confirmed=bad,action='ack')
+            with self.assertRaises(ValueError):self.d.command('confirm_reply',body)
+        self.expire()
+        self.assertEqual(self.d.desired,'decision')
+        self.assertIsNone(self.q.lookup(key)['confirmed_at'])
+        r=self.confirm(key,'ack')
+        self.assertEqual((r['state'],r['decision_action'],r['requires_confirmation']),('done','ack',False))
+        self.assertIsNotNone(r['confirmed_at'])
+        with self.assertRaises(Conflict): self.confirm(key,'ack')
+        self.assertEqual(self.q.snapshot()['queue'],[key])
+        self.expire()
+        self.assertEqual(self.d.desired,'idle')
+
+    def test_cancel_and_wrong_decision(self):
+        a,b=self.survey(),self.survey('B17')
+        for k in (a,b):
+            self.reply(k,1)
+            self.reply(k,2)
+        body=self.approval(a)
+        body.update(task_id=b,action='cancel')
+        with self.assertRaises(Conflict):self.d.command('confirm_reply',body)
+        self.assertFalse(self.confirm(a,'cancel')['active'])
+        self.assertEqual(self.d.current_id,b)
+        self.assertEqual(self.q.snapshot()['queue'],[])
+
+    def test_legacy_db(self):
+        with TemporaryDirectory() as tmp:
+            db=Path(tmp)/'legacy.db'
+            q=TaskQueue(db)
+            normal=q.start(dict(name='原有任務 M17'))
+            k=q.start(dict(name='自動名稱 M17'))
+            q.update(dict(task_id=k,state='decision'))
+            with q.db:
+                q.db.execute('DROP TABLE surveys')
+                q.db.execute('CREATE TABLE surveys(task_id TEXT PRIMARY KEY, target_count INTEGER, deadline REAL, slots TEXT, reason TEXT)')
+                q.db.execute("INSERT INTO surveys VALUES(?,1,1500,'[1]','full')",(k,))
+            q.db.close()
+            q=TaskQueue(db)
+            self.assertEqual(q.lookup(normal)['name'],'原有任務 M17')
+            r=q.public(q.lookup(k))
+            self.assertEqual((r['name'],r['received'],r['reason']),('回覆追蹤 M17',1,'full'))
+            token=r['decision_id']
+            self.assertTrue(token)
+            q.db.close()
+            q=TaskQueue(db)
+            self.assertEqual(q.lookup(k)['decision_id'],token)
+            q.db.close()
+
+    def test_full(self):
+        key=self.survey()
+        with self.assertRaises(Conflict): self.survey()
+        for bad in [True,0,3,'a@b.com']:
+            with self.assertRaises(ValueError): self.reply(key,bad)
+        for state in ['decision','done']:
+            with self.assertRaises(Conflict): self.set(key,state)
+        with ThreadPoolExecutor(5) as pool:
+            results=list(pool.map(lambda i:self.reply(key,i),[1]*10))
+        self.assertEqual(sum(r['counted'] for r in results),1)
+        self.assertEqual(results[-1]['missing'],[2])
+        r=self.reply(key,2)
+        self.assertEqual((r['received'],r['reason'],self.d.desired),(2,'full','decision'))
+        self.assertFalse(self.reply(key,2)['counted'])
+        with self.assertRaises(Conflict): self.set(key,'done')
+        self.confirm(key,'process')
+        self.set(key,'done')
+        self.expire()
+        self.assertEqual(self.d.desired,'idle')
+
+    def test_deadline(self):
+        with patch('time.time',return_value=1000):
+            key=self.survey()
+            self.reply(key,2)
+        with patch('time.time',return_value=1120):
+            self.d.tick()
+            self.assertEqual(self.d.desired,'decision')
+            self.assertEqual(self.q.lookup(key)['reason'],'deadline')
+            with self.assertRaises(Conflict): self.reply(key,1)
+            old=self.approval(key)
+            r=self.d.command('extend_survey',dict(**old,duration_seconds=60))
+            self.assertEqual((r['deadline'],r['missing'],r['state']),(1180,[1],'thinking'))
+            self.assertEqual(self.reply(key,1)['reason'],'full')
+            with self.assertRaises(Conflict):
+                self.d.command('confirm_reply',dict(**old,action='ack'))
+            self.assertEqual(self.d.desired,'decision')
+
+    def test_boundary_and_priority(self):
+        key=self.survey()
+        other=self.survey('B22')
+        self.set(other,'error')
+        with patch('time.time',return_value=self.q.lookup(key)['deadline']):
+            with self.assertRaises(Conflict): self.reply(key,1)
+            self.assertEqual(self.d.desired,'error')
+            self.set(other,'idle')
+            self.assertEqual(self.d.desired,'decision')
+            self.confirm(key,'process')
+            self.d.tick()
+            self.assertEqual(self.d.desired,'thinking')
+
+    def test_survey_restarts(self):
+        with TemporaryDirectory() as tmp:
+            db=Path(tmp)/'q.db'
+            q=TaskQueue(db)
+            k=q.start_survey(dict(code='A17',target_count=2,duration_seconds=100))
+            q.record_reply(dict(task_id=k,slot=1),d.time.time())
+            deadline=q.next_deadline
+            q.db.close()
+            with patch('time.time',return_value=deadline+1):
+                q=TaskQueue(db)
+                self.assertEqual(q.choose(0),(k,'decision',0))
+                self.assertEqual(q.public(q.lookup(k))['missing'],[2])
+                q.db.close()
+
+    def test_single_and_rotation(self):
+        a=self.start('a')
+        self.assertEqual(self.d.status()['frame_number'],0)
+        b=self.start('b')
+        self.assertEqual(self.d.status()['frame_number'],1)
+        self.expire()
+        self.assertEqual(self.d.status()['frame_number'],2)
+        self.expire()
+        self.assertEqual(self.d.current_id,a)
+        self.set(b,'decision')
+        self.assertEqual(self.d.current_id,b)
+        self.set(a,'error')
+        self.assertEqual(self.d.current_id,a)
+        self.set(a,'idle')
+        self.assertEqual(self.d.current_id,b)
+        self.assertFalse(self.q.lookup(a)['active'])
+
+    def test_fifo_and_resume(self):
+        a,b,c=[self.start(x) for x in 'abc']
+        self.set(b,'done')
+        self.set(c,'done')
+        self.set(b,'done')
+        self.assertEqual(self.q.snapshot()['queue'],[b,c])
+        self.set(a,'decision')
+        self.expire()
+        self.assertEqual(self.d.current_id,a)
+        self.set(a,'done')
+        for k in (b,c,a):
+            self.assertEqual(self.d.current_id,k)
+            self.expire()
+        self.assertEqual(self.d.desired,'idle')
+        with self.assertRaises(Conflict): self.set(a,'thinking')
+
+    def test_concurrent(self):
+        with ThreadPoolExecutor(10) as pool:
+            keys=list(pool.map(self.start,map(str,range(20))))
+            results=list(pool.map(lambda k:self.set(k,'done'),keys))
+        self.assertEqual(len(set(keys)),20)
+        self.assertEqual(len({x['number'] for x in results}),20)
+        order=[r['task_id'] for r in sorted(results,key=lambda r:r['finish_order'])]
+        self.assertEqual(order,self.q.snapshot()['queue'])
+
+    def test_resume_after_disconnect(self):
+        k=self.start('t')
+        self.link.down=True
+        r=self.set(k,'done')
+        self.assertFalse(r['displayed'])
+        self.assertIsNone(self.q.until)
+        self.assertIsNone(self.d.status()['frame'])
+        self.link.down=False
+        self.d.retry=0
+        self.d.tick()
+        self.assertTrue(self.d.connected)
+        self.assertIsNotNone(self.q.until)
+        self.assertEqual(self.d.status()['frame_state'],'done')
+
+    def test_restart(self):
+        with TemporaryDirectory() as tmp:
+            db=Path(tmp)/'q.db'
+            q=TaskQueue(db)
+            k=q.start({'name':'one'})
+            q.update({'task_id':k,'state':'done'})
+            q.db.close()
+            q=TaskQueue(db)
+            self.assertEqual(q.choose(0),(k,'done',0))
+            q.db.close()
+
+    def test_limit_and_stale_id(self):
+        keys=[self.start(str(i)) for i in range(99)]
+        with self.assertRaises(Conflict): self.start('full')
+        self.set(keys[0],'idle')
+        new=self.start('new')
+        self.assertEqual(self.q.lookup(new)['number'],1)
+        with self.assertRaises(KeyError): self.set(keys[0],'done')
+        with self.assertRaises(KeyError): self.set('01','done')
+        with self.assertRaises(ValueError): self.start('  ')
+
+if __name__=='__main__': unittest.main()

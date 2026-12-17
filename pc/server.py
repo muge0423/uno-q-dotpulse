@@ -1,7 +1,6 @@
 """DotPulse Windows gateway: loopback HTTP, one ADB USB serial, no Internet."""
 from __future__ import annotations
-import argparse, atexit, contextlib, http.client, json, math, mimetypes, os, re, statistics, subprocess, threading, time, uuid
-from collections import OrderedDict
+import argparse, atexit, contextlib, http.client, json, mimetypes, os, re, subprocess, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -9,10 +8,8 @@ from urllib.parse import urlsplit
 STATIC=Path(__file__).absolute().parent/'static'
 BOARD_SERIAL='737798171'
 BOARD_PORT=8769
-MAX_BODY=192*1024
-ID=re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-def now(): return time.perf_counter()
-def milli(t): return round((now()-t)*1000,3)
+MAX_BODY=1024
+STATES=('idle','thinking','decision','done','error')
 def dumps(x): return json.dumps(x,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf8')
 class Problem(Exception):
     def __init__(self,status,msg,extra=None):
@@ -44,8 +41,8 @@ class Board:
     def getport(self):
         with self.lock:
             if self.port: return self.port
-            if now()-self.last_retry<.5: raise OSError('waiting for USB reconnection')
-            self.last_retry=now()
+            if time.monotonic()-self.last_retry<.5: raise OSError('waiting for USB reconnection')
+            self.last_retry=time.monotonic()
             s=self.adb_cmd('forward','tcp:0',f'tcp:{BOARD_PORT}')
             if not s.isdecimal() or not 1<=int(s)<=65535: raise OSError('invalid ADB port')
             self.port=int(s); return self.port
@@ -70,121 +67,62 @@ class Board:
             # Never retry a mutation silently (it might have reached the board).
             raise Problem(503,'USB/board request failed: '+str(ex),{'connected':False}) from ex
 
-def qval(x,lo,hi,name):
-    if type(x) is not int or not lo<=x<=hi: raise Problem(400,f'{name} must be integer {lo}..{hi}')
-    return x
-def keys(d,allowed,required=()):
-    if not isinstance(d,dict) or set(d)-set(allowed) or not set(required)<=set(d):
-        raise Problem(400,'unexpected or missing arguments')
-def pct(a,k):
-    if not a: return None
-    return round(statistics.median(a) if k==50 else sorted(a)[math.ceil(k/100*len(a))-1],3)
 class Desk:
-    def __init__(self,board,port):
-        self.board=board; self.port=port; self.jobs=OrderedDict(); self.lock=threading.Lock()
+    def __init__(self,board):
+        self.board=board
+
     def status(self):
-        # Use actual MCU frame as freshness evidence. Do not manufacture animations locally.
         d=self.board.call('GET','/v1/status')
-        cards=self.board.call('GET','/v1/decisions')
-        events=self.board.call('GET','/v1/events')
-        d.update(cards)
-        frame={}
-        if d.get('connected'):
-            try: frame=self.board.call('GET','/v1/frame')
-            except Problem as ex:
-                d.update(connected=False,last_error=ex.data['error'])
-        frm=frame.get('frame')
-        if not isinstance(frm,str) or not re.fullmatch('[0-7]{104}',frm): frm=None
-        if frm is None and d.get('connected'): d.update(connected=False,last_error='MCU frame unavailable')
-        fresh=frame.get('seq') if frm is not None else None
-        state=frame.get('state', (d.get('mcu') or {}).get('state'))
-        d.update(ok=bool(d.get('connected') and frm is not None),recent_events=events.get('events',[]),
-                 seq=fresh,frame=frm,frame_seq=fresh,frame_state=state,
-                 board_rpc_ms=frame.get('board_rpc_ms'),suppress_interruptions=bool(d.get('connected') and state=='focus'))
+        if d.get('version')!=3:
+            raise Problem(503,'Please update the DotPulse board service')
+        if not (d.get('connected') and d.get('frame_state') in STATES
+                and isinstance(d.get('frame'),str) and re.fullmatch('[0-7]{104}',d['frame'])
+                and type(d.get('seq')) is int):
+            d.update(ok=False,connected=False,seq=None,frame=None,frame_state=None,frame_number=None)
         return d
+
     def tool(self,name,body):
-        if name=='get_desk_status':
-            keys(body,[]); return self.status()
-        if name=='set_avatar_state':
-            keys(body,['state','value','duration_s','label','message','animation_id'],['state'])
-            if body['state'] not in ('idle','thinking','progress','decision','focus','done','custom','offline'):
-                raise Problem(400,'invalid state')
-            return self.board.call('POST','/v1/state',body)
-        if name=='update_progress':
-            keys(body,['value'],['value'])
-            return self.board.call('POST','/v1/state',{'state':'progress','value':qval(body['value'],0,100,'value')})
-        if name=='push_decision':
-            keys(body,['title','message','label'],['title','message'])
-            if not all(isinstance(body[k],str) and body[k].strip() for k in ('title','message')):
-                raise Problem(400,'nonempty title and message required')
-            return self.board.call('POST','/v1/decisions',body)
-        raise Problem(404,'unknown tool')
-    def update(self,j,**kwargs):
-        with self.lock: self.jobs[j].update(kwargs)
-    def job(self,j):
-        with self.lock:
-            if j not in self.jobs: raise Problem(404,'unknown job')
-            return dict(self.jobs[j])
-    def queue(self,kind):
-        with self.lock:
-            if any(v['status'] in ('queued','running') for v in self.jobs.values()):
-                raise Problem(409,'another demo or benchmark is running')
-            j=uuid.uuid4().hex[:12]
-            self.jobs[j]={'ok':True,'id':j,'job_id':j,'kind':kind,'status':'queued','progress':0,'steps':[],'result':None,'error':None}
-            while len(self.jobs)>25: self.jobs.popitem(last=False)
-        th=threading.Thread(target=self.runjob,args=(j,kind),daemon=True); th.start()
-        return self.job(j)
-    def runjob(self,j,kind):
-        self.update(j,status='running')
-        try:
-            if kind=='benchmark':
-                samples=[]; w=[]; b=[]
-                for i in range(40):
-                    t=now()
-                    try:
-                        r=localhost(self.port,'POST','/api/tool/update_progress',{'value':round(i*100/39)},10)
-                        ms=milli(t)
-                        ok=bool(r.get('applied') and r.get('seq') and (r.get('mcu') or {}).get('seq')==r['seq'])
-                        row={'i':i+1,'ok':ok,'seq':r.get('seq'),'ms':ms,'board_rpc_ms':r.get('board_rpc_ms')}
-                        if ok:
-                            w.append(ms)
-                            if type(row['board_rpc_ms']) in (int,float): b.append(row['board_rpc_ms'])
-                        else: row['error']='unconfirmed MCU sequence'
-                    except Exception as e:
-                        row={'i':i+1,'ok':False,'seq':None,'ms':milli(t),'board_rpc_ms':None,'error':str(e)[:220]}
-                    samples.append(row); self.update(j,progress=round((i+1)*100/40)); time.sleep(.06)
-                result=dict(n=40,successes=len(w),failures=40-len(w),failure_rate=(40-len(w))/40,
-                     p50_ms=pct(w,50),p95_ms=pct(w,95),bridge_p50_ms=pct(b,50),bridge_p95_ms=pct(b,95),
-                     samples=samples,metric='Windows loopback HTTP to confirmed MCU application acknowledgement, not optical')
+        if name=='get_tasks':
+            if body: raise Problem(400,'No arguments expected')
+            return self.status()
+        if name=='start_task':
+            if set(body)!={'name'} or not isinstance(body['name'],str) or not 1<=len(body['name'].strip())<=60:
+                raise Problem(400,'Expected a task name (1 to 60 characters)')
+        elif name=='start_survey':
+            if (set(body)-{'name'}!={'code','target_count','duration_seconds'} or
+                    ('name' in body and (not isinstance(body['name'],str) or not body['name'].isprintable()
+                     or not 1<=len(body['name'].strip())<=60)) or
+                    not isinstance(body['code'],str) or not re.fullmatch('[A-Z][A-Z0-9-]{1,15}',body['code']) or
+                    type(body['target_count']) is not int or not 1<=body['target_count']<=99 or
+                    type(body['duration_seconds']) is not int or not 1<=body['duration_seconds']<=2592000):
+                raise Problem(400,'Expected task code, optional name, reply count and duration in seconds')
+        elif name in ('record_reply','extend_survey','confirm_reply'):
+            def valid_id(key):
+                return isinstance(body.get(key),str) and re.fullmatch('[0-9a-f]{32}',body[key])
+            if not valid_id('task_id'):
+                raise Problem(400,'Expected task_id')
+            if name=='record_reply':
+                if set(body)!={'task_id','slot'} or type(body['slot']) is not int or not 1<=body['slot']<=99:
+                    raise Problem(400,'Expected a valid reply slot')
             else:
-                steps=[]; cardid=None
-                def step(state,tool,args):
-                    t=now(); r=self.tool(tool,args)
-                    if not r.get('applied') or not r.get('seq'): raise RuntimeError(f'{state}: no confirmed MCU sequence')
-                    steps.append({'state':state,'seq':r['seq'],'ms':milli(t)})
-                    self.update(j,steps=steps.copy(),progress=min(99,round(len(steps)*100/8)))
-                    return r
-                step('idle','set_avatar_state',{'state':'idle'}); time.sleep(1.35)
-                step('thinking','set_avatar_state',{'state':'thinking'}); time.sleep(1.85)
-                for n in (25,68,100): step('progress','update_progress',{'value':n}); time.sleep(.65)
-                r=step('decision','push_decision',{'title':'離線展示：開始專注？','message':'本次展示會自動核准此示範卡片。','label':'FOCUS?'})
-                cardid=(r.get('decision') or {}).get('id')
-                if cardid is None or not ID.fullmatch(str(cardid)): raise RuntimeError('demo card not returned')
-                time.sleep(2.1)
-                choice=self.board.call('POST',f'/v1/decisions/{cardid}/approve',{})
-                if not choice.get('ok'): raise RuntimeError('demo approval not acknowledged')
-                step('focus','set_avatar_state',{'state':'focus','duration_s':5})
-                deadline=now()+9
-                while now()<deadline:
-                    time.sleep(.35); ss=self.board.call('GET','/v1/status'); m=ss.get('mcu') or {}
-                    if ss.get('connected') and m.get('state')=='done':
-                        steps.append({'state':'done','seq':m['seq'],'automatic':True});break
-                else: raise RuntimeError('focus did not automatically complete')
-                result={'steps':steps,'demo_card_id':cardid,'completed':True}; self.update(j,steps=steps)
-            self.update(j,status='done',progress=100,result=result)
-        except Exception as e: self.update(j,status='failed',error=str(e)[:350])
+                field='action' if name=='confirm_reply' else 'duration_seconds'
+                if (set(body)!={'task_id','decision_id','owner_confirmed',field} or
+                        not valid_id('decision_id') or body['owner_confirmed'] is not True):
+                    raise Problem(400,'Require explicit owner confirmation and current decision_id')
+                if field=='action' and body[field] not in ('ack','process','cancel'):
+                    raise Problem(400,'Expected ack, process or cancel')
+                if field=='duration_seconds' and (type(body[field]) is not int or not 1<=body[field]<=2592000):
+                    raise Problem(400,'Invalid extension duration')
+        elif name=='update_task':
+            if (set(body)!={'task_id','state'} or body['state'] not in STATES or
+                    not isinstance(body['task_id'],str) or not re.fullmatch('[0-9a-f]{32}',body['task_id'])):
+                raise Problem(400,'Use the original unique task_id and a valid state')
+        else:
+            raise Problem(404,'Unknown tool')
+        return self.board.call('POST','/v1/'+name,body)
+
 class Web(BaseHTTPRequestHandler):
-    server_version='DotPulse/1'
+    server_version='DotPulse/3'
     def setup(self):
         super().setup(); self.connection.settimeout(7)
     def log_message(self,*args): pass
@@ -193,7 +131,7 @@ class Web(BaseHTTPRequestHandler):
         self.send_header('Content-Length',str(len(b))); self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff'); self.send_header('Referrer-Policy','no-referrer')
         self.send_header('X-Frame-Options','DENY')
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
         self.end_headers()
         with contextlib.suppress(BrokenPipeError,ConnectionResetError): self.wfile.write(b)
     def route(self):
@@ -217,18 +155,9 @@ class Web(BaseHTTPRequestHandler):
             if not 1<=n<=MAX_BODY: raise Problem(413,'invalid body length')
             data=json.loads(self.rfile.read(n).decode('utf8'),parse_constant=lambda _: (_ for _ in ()).throw(ValueError('invalid number')))
             if not isinstance(data,dict): raise Problem(400,'JSON object required')
-        if method=='GET' and path=='/api/health': return {'ok':True,'service':'DotPulse','version':1}
+        if method=='GET' and path=='/api/health': return {'ok':True,'service':'DotPulse','version':3}
         if method=='GET' and path=='/api/status': return desk.status()
         if method=='POST' and path.startswith('/api/tool/'): return desk.tool(path[10:],data)
-        m=re.fullmatch(r'/api/decision/([A-Za-z0-9_-]{1,64})/(approve|reject|defer)',path)
-        if m and method=='POST':
-            keys(data,[]); return desk.board.call('POST','/v1/decisions/%s/%s'%m.groups(),{})
-        m=re.fullmatch(r'/api/animations/([A-Za-z0-9_-]{1,48})',path)
-        if m and method in ('GET','PUT'): return desk.board.call(method,'/v1/animations/'+m.group(1),data if method=='PUT' else None)
-        if method=='POST' and path in ('/api/demo','/api/benchmark'):
-            keys(data,[]); return desk.queue(path.rsplit('/',1)[-1])
-        m=re.fullmatch(r'/api/jobs/([a-f0-9]{12})',path)
-        if method=='GET' and m: return desk.job(m.group(1))
         if method=='GET':
             name=path.removeprefix('/static/') if path.startswith('/static/') else path.removeprefix('/')
             name=name or 'index.html'
@@ -252,9 +181,10 @@ class Server(ThreadingHTTPServer):
     allow_reuse_address=False
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--port',type=int,default=8770);p.add_argument('--adb');args=p.parse_args()
-    board=Board(args.adb); atexit.register(board.drop)
-    server=Server(('127.0.0.1',args.port),Web);server.desk=Desk(board,server.server_port)
-    print(f'DotPulse http://127.0.0.1:{server.server_port} | USB {BOARD_SERIAL}',flush=True)
+    board=Board(args.adb or os.getenv('DOTPULSE_ADB'),os.getenv('DOTPULSE_SERIAL') or BOARD_SERIAL)
+    atexit.register(board.drop)
+    server=Server(('127.0.0.1',args.port),Web);server.desk=Desk(board)
+    print(f'DotPulse http://127.0.0.1:{server.server_port} | USB {board.serial}',flush=True)
     try: server.serve_forever()
     except KeyboardInterrupt: pass
     finally: server.server_close(); board.drop()
